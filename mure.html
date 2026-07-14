@@ -1184,6 +1184,10 @@
         agents: []
     };
 
+    // 1. Initialize RAM storage globally
+    window.inMemoryProperties = [];
+    let renderQueueTimeout = null;
+
     function initStorage() {
         if (!localStorage.getItem('aura_data')) {
             localStorage.setItem('aura_data', JSON.stringify(initialData));
@@ -1194,7 +1198,9 @@
         let data = JSON.parse(localStorage.getItem('aura_data'));
         if (!data) data = initialData;
         
-        if (!data.properties) data.properties = [];
+        // STRICTLY FORBID BROWSER STORAGE FOR PROPERTIES to prevent quota crashes
+        data.properties = []; 
+        
         if (!data.leads) data.leads = [];
         if (!data.locations) data.locations = [];
         if (!data.developers) data.developers = [];
@@ -1206,8 +1212,19 @@
     }
     
     function saveData(data) {
-        localStorage.setItem('aura_data', JSON.stringify(data));
-        updateDashboardStats();
+        try {
+            // Strip out properties entirely before saving to browser storage
+            const dataToSave = { ...data, properties: [] };
+            localStorage.setItem('aura_data', JSON.stringify(dataToSave));
+        } catch (error) {
+            console.warn("Storage warning handled gracefully.", error);
+        }
+        
+        try {
+            updateDashboardStats();
+        } catch (e) {
+            console.error("Dashboard stats update skipped.", e);
+        }
     }
 
     const formatCurrency = (amount) => {
@@ -1267,6 +1284,7 @@
         document.getElementById(id).classList.remove('active');
         if(id === 'propertyModal') {
             document.getElementById('propertyForm').reset();
+            document.getElementById('propId').value = '';
             document.getElementById('oldPropTitle').value = '';
             resetImagePreviews();
             switchTab('tab-basic');
@@ -1302,7 +1320,10 @@
     // --- RENDERING FUNCTIONS ---
     function updateDashboardStats() {
         const data = getData();
-        document.getElementById('stat-properties').innerText = data.properties.length;
+        // Dashboard explicitly uses live RAM count for 100% accuracy
+        const propsCount = window.inMemoryProperties ? window.inMemoryProperties.length : 0;
+        document.getElementById('stat-properties').innerText = propsCount;
+        
         document.getElementById('stat-leads').innerText = data.leads.length;
         document.getElementById('stat-reviews').innerText = data.reviews.length;
 
@@ -1337,26 +1358,46 @@
 
         try {
             const tbody = document.getElementById('properties-table-body');
-            tbody.innerHTML = '<tr><td colspan="11" style="text-align:center; padding: 40px;"><i class="ph ph-spinner ph-spin" style="font-size: 2rem; color: var(--gold);"></i><p style="margin-top: 10px; color: var(--text-muted);">Syncing properties...</p></td></tr>';
+            
+            if(tbody && window.inMemoryProperties.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="11" style="text-align:center; padding: 40px;"><i class="ph ph-spinner ph-spin" style="font-size: 2rem; color: var(--gold);"></i><p style="margin-top: 10px; color: var(--text-muted);">Syncing live properties...</p></td></tr>';
+            }
 
             const response = await fetch(`${sheetUrl}?apiKey=${API_KEY}`);
-            const result = await response.json();
+            const textResponse = await response.text();
+            const result = JSON.parse(textResponse);
 
-            if (result.data) {
-                const data = getData();
-                const validProperties = result.data.filter(p => p.property_id);
-                data.properties = validProperties;
-                saveData(data);
-                renderProperties();
-            } else if (result.error) {
-                throw new Error(result.error);
+            let extractedData = result.data || result.items || result.properties || (Array.isArray(result) ? result : null);
+
+            if (extractedData && Array.isArray(extractedData)) {
+                const validProperties = extractedData.filter(p => p.property_id || p.id || p.title || p.Name || p['Property Title']);
+
+                validProperties.forEach((p, index) => {
+                     if(!p.property_id) {
+                         p.property_id = p.id || `prop_auto_${Date.now()}_${index}`;
+                     }
+                });
+
+                // ONLY USE RAM (Memory) - Zero Browser Storage
+                window.inMemoryProperties = validProperties;
+                
+                // Immediately update dashboard counts
+                updateDashboardStats(); 
+
+                if(document.getElementById('properties').classList.contains('active')) {
+                    renderProperties();
+                }
+            } else {
+                 throw new Error("No data array found in response.");
             }
         } catch (error) {
             console.error('Error fetching from Sheets:', error);
-            showToast('Could not sync with Sheets. Showing offline data.', 'error');
-            renderProperties();
+            showToast('Could not sync with Sheets. Please check API.', 'error');
         }
     }
+
+    // Call fetch instantly as script loads (bypassing window.onload delays)
+    fetchPropertiesFromSheets();
 
     async function fetchNewsFromSheets() {
         const sheetUrl = GOOGLE_SHEETS_NEWS_WEB_APP_URL.trim() || GOOGLE_SHEETS_WEB_APP_URL.trim();
@@ -1501,8 +1542,14 @@
     }
 
     function renderProperties() {
-        const data = getData();
+        // Read strictly from RAM
+        const propertiesToRender = window.inMemoryProperties || [];
+        
         const tbody = document.getElementById('properties-table-body');
+        if(!tbody) return;
+        
+        // Stop any currently running render batch to prevent overlapping
+        if (renderQueueTimeout) clearTimeout(renderQueueTimeout);
         tbody.innerHTML = '';
         
         const fSearch = document.getElementById('filterSearch')?.value.toLowerCase() || '';
@@ -1514,11 +1561,10 @@
             fValue = activePill.getAttribute('data-filter');
         }
 
-        const filtered = data.properties.filter(prop => {
-            const title = prop.title || '';
+        const filtered = propertiesToRender.filter(prop => {
+            const title = prop.title || prop.Name || prop['Property Title'] || '';
             if(fSearch && !title.toLowerCase().includes(fSearch)) return false;
             
-            // Smart case-insensitive matching
             if (fCategory && fValue) {
                 const searchVal = fValue.toLowerCase();
                 if (fCategory === 'const') {
@@ -1533,46 +1579,73 @@
             return true;
         });
         
-        filtered.reverse().forEach(prop => {
-            let safeStatus = String(prop.status || 'Available').trim();
-            let safeConstStatus = String(prop.construction_status || 'Ready').trim();
+        if (filtered.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="11" style="text-align:center; padding: 20px; color: var(--text-muted);">No properties found matching criteria.</td></tr>';
+            return;
+        }
+        
+        // Staggered 1-by-1 Progressive Rendering to avoid browser freezing
+        const propertiesToProcess = [...filtered].reverse();
+        let index = 0;
+        const batchSize = 3; // Render 3 rows per frame cycle
+
+        function renderNextBatch() {
+            const fragment = document.createDocumentFragment();
             
-            let statusClass = safeStatus.toLowerCase().includes('sold') ? 'status-sold' : 'status-ready';
-            if(safeStatus.toLowerCase().includes('sale')) statusClass = 'status-offplan';
-            let constClass = safeConstStatus.toLowerCase().includes('ready') ? 'status-ready' : 'status-offplan';
+            for (let i = 0; i < batchSize && index < propertiesToProcess.length; i++, index++) {
+                const prop = propertiesToProcess[index];
+                
+                let safeStatus = String(prop.status || 'Available').trim();
+                let safeConstStatus = String(prop.construction_status || 'Ready').trim();
+                
+                let statusClass = safeStatus.toLowerCase().includes('sold') ? 'status-sold' : 'status-ready';
+                if(safeStatus.toLowerCase().includes('sale')) statusClass = 'status-offplan';
+                let constClass = safeConstStatus.toLowerCase().includes('ready') ? 'status-ready' : 'status-offplan';
+                
+                const trendingBadge = String(prop.trending).toLowerCase() === 'yes' ? '<span style="color:var(--gold)"><i class="ph-fill ph-fire"></i></span>' : '-';
+
+                const rawPrice = prop.price || 0;
+                const cleanPrice = String(rawPrice).replace(/[^0-9]/g, '');
+                const priceNum = parseInt(cleanPrice);
+                const displayPrice = isNaN(priceNum) || priceNum === 0 ? 'POA' : formatCurrency(priceNum);
+
+                const pBeds = prop.bedrooms || prop.Bedrooms || '-';
+                const pArea = prop.area_sqft || prop['Area (sqft)'] || '-';
+                const pType = prop.property_type || prop.type || prop['Property Type'] || '-';
+
+                const tr = document.createElement('tr');
+                tr.style.animation = 'fadeIn 0.3s ease forwards';
+                tr.innerHTML = `
+                    <td class="td-image"><img loading="lazy" src="${prop.image_1 || 'https://images.unsplash.com/photo-1512917774080-9991f1c4c750?auto=format&fit=crop&w=400&q=80'}" alt="${prop.title || 'Property'}"></td>
+                    <td><strong>${prop.title || '-'}</strong></td>
+                    <td>${prop.location || '-'}</td>
+                    <td>${displayPrice}</td>
+                    <td>${pType}</td>
+                    <td><span class="status-badge ${statusClass}">${safeStatus}</span></td>
+                    <td><span class="status-badge ${constClass}">${safeConstStatus}</span></td>
+                    <td>${pBeds !== '-' ? pBeds + ' <i class="ph ph-bed text-muted"></i>' : '-'}</td>
+                    <td>${pArea}</td>
+                    <td>${trendingBadge}</td>
+                    <td>
+                        <div class="action-btns">
+                            <button class="action-btn edit" onclick="editProperty('${prop.property_id}')"><i class="ph ph-pencil-simple"></i></button>
+                            <button class="action-btn delete" onclick="deleteProperty('${prop.property_id}', this)"><i class="ph ph-trash"></i></button>
+                        </div>
+                    </td>
+                `;
+                fragment.appendChild(tr);
+            }
             
-            const trendingBadge = String(prop.trending).toLowerCase() === 'yes' ? '<span style="color:var(--gold)"><i class="ph-fill ph-fire"></i></span>' : '-';
-
-            const rawPrice = prop.price || 0;
-            const cleanPrice = String(rawPrice).replace(/[^0-9]/g, '');
-            const priceNum = parseInt(cleanPrice);
-            const displayPrice = isNaN(priceNum) || priceNum === 0 ? 'POA' : formatCurrency(priceNum);
-
-            const pBeds = prop.bedrooms || prop.Bedrooms || '-';
-            const pArea = prop.area_sqft || prop['Area (sqft)'] || '-';
-            const pType = prop.property_type || prop.type || prop['Property Type'] || '-';
-
-            const tr = document.createElement('tr');
-            tr.innerHTML = `
-                <td class="td-image"><img src="${prop.image_1 || 'https://images.unsplash.com/photo-1512917774080-9991f1c4c750?auto=format&fit=crop&w=400&q=80'}" alt="${prop.title || 'Property'}"></td>
-                <td><strong>${prop.title || '-'}</strong></td>
-                <td>${prop.location || '-'}</td>
-                <td>${displayPrice}</td>
-                <td>${pType}</td>
-                <td><span class="status-badge ${statusClass}">${safeStatus}</span></td>
-                <td><span class="status-badge ${constClass}">${safeConstStatus}</span></td>
-                <td>${pBeds !== '-' ? pBeds + ' <i class="ph ph-bed text-muted"></i>' : '-'}</td>
-                <td>${pArea}</td>
-                <td>${trendingBadge}</td>
-                <td>
-                    <div class="action-btns">
-                        <button class="action-btn edit" onclick="editProperty('${prop.property_id}')"><i class="ph ph-pencil-simple"></i></button>
-                        <button class="action-btn delete" onclick="deleteProperty('${prop.property_id}', this)"><i class="ph ph-trash"></i></button>
-                    </div>
-                </td>
-            `;
-            tbody.appendChild(tr);
-        });
+            tbody.appendChild(fragment);
+            
+            // If there are more properties, schedule the next batch
+            if (index < propertiesToProcess.length) {
+                renderQueueTimeout = setTimeout(renderNextBatch, 10); // 10ms breathing room for browser
+            }
+        }
+        
+        // Start the rendering loop
+        renderNextBatch();
     }
 
     function renderLeads() {
@@ -1959,8 +2032,10 @@
         saveBtn.style.opacity = '0.7';
         saveBtn.style.cursor = 'not-allowed';
 
+        const generatedId = 'prop_' + Date.now() + '_' + Math.random().toString(36).substring(2, 10);
+
         const newPropertyObj = {
-            property_id: id ? String(id) : Date.now().toString(), 
+            property_id: id ? String(id) : generatedId, 
             old_title: oldTitle,
             title: title,
             price: parseInt(price) || 0,
@@ -2007,6 +2082,16 @@
             } else {
                 data.properties.push(newPropertyObj);
                 showToast('Property added successfully');
+            }
+
+            // Sync with in-memory properties to immediately display changes
+            if (window.inMemoryProperties) {
+                if (id) {
+                    const memIndex = window.inMemoryProperties.findIndex(p => String(p.property_id) === String(id));
+                    if (memIndex > -1) window.inMemoryProperties[memIndex] = newPropertyObj;
+                } else {
+                    window.inMemoryProperties.push(newPropertyObj);
+                }
             }
 
             saveData(data);
@@ -2351,7 +2436,9 @@
 
     function editProperty(id) {
         const data = getData();
-        const prop = data.properties.find(p => String(p.property_id) === String(id));
+        // Read directly from in-memory properties to ensure we get ALL images, bypassing local storage limits
+        const propertiesList = window.inMemoryProperties || data.properties || [];
+        const prop = propertiesList.find(p => String(p.property_id) === String(id));
         if(!prop) return;
 
         document.getElementById('propertyModalTitle').innerText = 'Edit Property';
@@ -2511,8 +2598,8 @@
             try {
                 const sheetUrl = GOOGLE_SHEETS_WEB_APP_URL.trim();
                 if (sheetUrl) {
-                    const data = getData();
-                    const prop = data.properties.find(p => String(p.property_id) === String(id));
+                    const propertiesList = window.inMemoryProperties || getData().properties;
+                    const prop = propertiesList.find(p => String(p.property_id) === String(id));
                     await fetch(sheetUrl, {
                         method: 'POST',
                         mode: 'no-cors',
@@ -2523,6 +2610,12 @@
 
                 const data = getData();
                 data.properties = data.properties.filter(p => String(p.property_id) !== String(id));
+                
+                // Keep in-memory properties in sync to instantly remove from UI
+                if (window.inMemoryProperties) {
+                    window.inMemoryProperties = window.inMemoryProperties.filter(p => String(p.property_id) !== String(id));
+                }
+
                 saveData(data);
                 renderProperties();
                 showToast('Property deleted successfully', 'success');
@@ -2743,9 +2836,10 @@
             });
         });
 
+        // Initialize UI stats instantly
         updateDashboardStats();
         
-        fetchPropertiesFromSheets();
+        // Fetch others, properties was already called globally above
         fetchNewsFromSheets();
         fetchReviewsFromSheets();
         fetchLocationsAndDevelopersFromSheets();
